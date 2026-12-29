@@ -1,137 +1,162 @@
-import os
-import time
-import logging
 import argparse
+import os
+import sys
+import time
 
 import torch
-import torch.nn as nn
-import torch.optim as optim
-import torch.backends.cudnn as cudnn
-from torchvision import datasets, transforms
+import torch.distributed as dist
+from torch import nn
+from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler, TensorDataset
 
-from apex.fp16_utils import *
-from apex import amp, optimizers
-
-from model import ft_net
 from cross_entropy import ModelParallelCrossEntropy
-from utils import get_class_split, get_sparse_onehot_label, compute_batch_acc
+from model import Classifier, ft_net
+from utils import GatherBatch, compute_batch_acc
 
 
-def get_data_loader(data_path, batch_size):
-    transform_train_list = [
-        transforms.Resize((384, 192), interpolation=3),
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train a replicated encoder and a class-sharded FC.")
+    device = parser.add_mutually_exclusive_group()
+    device.add_argument("--cpu", action="store_true", help="use Gloo even if CUDA is available")
+    device.add_argument("--gpus", help="legacy single-node launcher, e.g. 0,1")
+    parser.add_argument("--data_path", "--data-path", help="ImageFolder root (default: 3 synthetic batches)")
+    parser.add_argument("--no-pretrained", action="store_true", help="initialize ResNet-50 offline")
+    parser.add_argument("--num_epochs", "--num-epochs", type=int)
+    parser.add_argument("--batch_size", "--batch-size", type=int, default=32, help="global batch size")
+    parser.add_argument("--num_classes", "--num-classes", type=int, default=0, help="0 infers class count")
+    parser.add_argument("--lr", type=float, default=0.05)
+    parser.add_argument("--am", action="store_true", help="AM-softmax (margin 0.35, scale 30)")
+    parser.add_argument("--model_parallel", "--model-parallel", action="store_true", help="split FC by class")
+    parser.add_argument("--sample-rate", type=float, default=1.0, help="fraction of local classes to use")
+    amp = parser.add_mutually_exclusive_group()
+    amp.add_argument("--fp16", action="store_true")
+    amp.add_argument("--bf16", action="store_true")
+    args = parser.parse_args()
+    if args.data_path == "":
+        parser.error("--data-path must point to an ImageFolder directory")
+    if args.num_epochs is None:
+        args.num_epochs = 15 if args.data_path else 1
+    if args.num_epochs < 1 or args.batch_size < 1 or args.num_classes < 0:
+        parser.error("epochs and batch size must be positive, num_classes must be nonnegative")
+    if not 0 < args.sample_rate <= 1 or (args.sample_rate < 1 and not args.model_parallel):
+        parser.error("--sample-rate must be in (0, 1] and sampling requires --model-parallel")
+    if args.gpus is not None:
+        ids = args.gpus.split(",")
+        if not all(i.isdigit() for i in ids) or len(set(ids)) != len(ids):
+            parser.error("--gpus needs distinct comma-separated GPU ids")
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
+        if not torch.cuda.is_available() or torch.cuda.device_count() < len(ids):
+            parser.error("requested GPUs unavailable, use --cpu for a CPU demo")
+        if len(ids) > 1 and "RANK" not in os.environ:
+            os.execv(sys.executable, [sys.executable, "-m", "torch.distributed.run",
+                                     "--standalone", f"--nproc-per-node={len(ids)}", *sys.argv])
+    return args
+
+
+def data_and_encoder(args):
+    if args.data_path is None:
+        classes = args.num_classes or 751
+        count = args.batch_size * 3
+        dataset = TensorDataset(torch.randn(count, 32), torch.randint(min(751, classes), (count,)))
+        return dataset, nn.Linear(32, 256), classes
+
+    from torchvision import datasets, transforms
+
+    dataset = datasets.ImageFolder(args.data_path, transforms.Compose([
+        transforms.Resize((384, 192), interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.RandomHorizontalFlip(),
         transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-        ]
-    data_transforms = transforms.Compose(transform_train_list)
-    image_dataset = datasets.ImageFolder(data_path, data_transforms)
-    dataloader = torch.utils.data.DataLoader(
-                                    image_dataset,
-                                    batch_size=batch_size,
-                                    shuffle=True,
-                                    num_workers=8,
-                                    pin_memory=True
-                                    )
-    return len(image_dataset.classes), dataloader
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ]))
+    return dataset, ft_net(256, not args.no_pretrained), max(args.num_classes, len(dataset.classes))
 
 
-def train_model(opt, data_loader, model, criterion, optimizer, class_split):
-    logging.info("Start training...")
-    for epoch in range(opt.num_epochs):
-        data_loader_iter = iter(data_loader)
-        for step in range(len(data_loader)):
-            start_time = time.time()
-            images, labels = data_loader_iter.next()
-            images = images.cuda(0)
-            labels = labels.cuda(0)
-            onehot_labels = get_sparse_onehot_label(labels, opt.num_gpus, opt.num_classes, opt.model_parallel, class_split)
-            # Forward
-            optimizer.zero_grad()
-            logits = model(images, labels=onehot_labels)
-            # Loss calculation
-            if opt.model_parallel:
-                compute_loss = step > 0 and step % 10 == 0
-                loss = criterion(compute_loss, opt.fp16, onehot_labels, *logits)
-            else:
-                loss = criterion(logits, labels)
-            # Backward
-            scale = 1.0
-            if opt.fp16:
-                with amp.scale_loss(loss, optimizer) as scaled_loss:
-                    scale = scaled_loss.item() / loss.item()
-                    scaled_loss.backward()
-            else:
-                loss.backward()
-            optimizer.step()
-            # Log training progress
-            if step > 0 and step % 10 == 0:
-                example_per_second = opt.batch_size / float(time.time() - start_time)
-                batch_acc = compute_batch_acc(logits, labels, opt.batch_size, opt.model_parallel, step)
-                logging.info(
-                        "epoch [%.3d] iter = %d loss = %.3f scale = %.3f acc = %.4f example/sec = %.2f" %
-                        (epoch+1, step, loss.item(), scale, batch_acc, example_per_second)
-                    )
+def train(args, device, rank, world):
+    torch.manual_seed(2019)
+    dataset, encoder, classes = data_and_encoder(args)
+    sampler = DistributedSampler(dataset, num_replicas=world, rank=rank)
+    loader = DataLoader(dataset, batch_size=args.batch_size // world, sampler=sampler,
+                        num_workers=2 if args.data_path and device.type == "cuda" else 0,
+                        pin_memory=device.type == "cuda")
+    sharded = args.model_parallel and world > 1
+    torch.manual_seed(2019 + rank)
+    encoder.to(device)
+    with torch.device(device):
+        head = Classifier(256, classes, am=args.am, sharded=sharded, sample_rate=args.sample_rate)
+    if world > 1:
+        encoder = DDP(encoder)
+        if not sharded:
+            head = DDP(head)
+    optimizer = torch.optim.SGD([*encoder.parameters(), *head.parameters()], lr=args.lr,
+                                weight_decay=5e-4, momentum=0.9, nesterov=True)
+    if sharded and args.fp16:
+        # An overflow on one FC shard must skip the optimizer step on every rank.
+        from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
+        scaler = ShardedGradScaler()
+    else:
+        scaler = torch.amp.GradScaler(device.type, enabled=args.fp16)
+    dtype = torch.float16 if args.fp16 else torch.bfloat16
+
+    if rank == 0:
+        print(f"{device} x {world} | {'ImageFolder' if args.data_path else 'synthetic'} | "
+              f"{classes} classes | global batch {args.batch_size} | sample rate {args.sample_rate}")
+    for epoch in range(args.num_epochs):
+        sampler.set_epoch(epoch)
+        start = time.perf_counter()
+        seen = 0
+        for step, (images, labels) in enumerate(loader, 1):
+            images = images.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device.type, dtype=dtype, enabled=args.fp16 or args.bf16):
+                features = encoder(images)
+            features = features.float()
+            if sharded:
+                features, labels = GatherBatch.apply(features, labels)
+            logits, target = head(features, labels)
+            loss = (ModelParallelCrossEntropy.apply(logits, target) if sharded
+                    else F.cross_entropy(logits, target))
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            seen += len(images) * world
+            if step == 1 or step % 10 == 0 or step == len(loader):
+                stats = torch.stack((loss.detach(), compute_batch_acc(logits, target, sharded)))
+                if world > 1 and not sharded:
+                    dist.all_reduce(stats)
+                    stats /= world
+                if rank == 0:
+                    value, accuracy = stats.tolist()
+                    speed = seen / (time.perf_counter() - start)
+                    scale = f" scale={scaler.get_scale():g}" if args.fp16 else ""
+                    print(f"epoch {epoch + 1} step {step} loss={value:.5f}{scale} "
+                          f"acc={accuracy:.4f} examples/s={speed:.1f}", flush=True)
+            del logits  # Release this batch's class scores before allocating the next batch.
+
+
+def main():
+    args = parse_args()
+    rank = int(os.environ.get("RANK", 0))
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    if args.batch_size % world:
+        raise ValueError("global batch size must be divisible by WORLD_SIZE")
+    cuda = not args.cpu and torch.cuda.is_available()
+    if args.fp16 and not cuda:
+        raise ValueError("--fp16 needs CUDA, use --bf16 or FP32 on CPU")
+    device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0))) if cuda else torch.device("cpu")
+    if cuda:
+        torch.cuda.set_device(device)
+        if args.bf16 and not torch.cuda.is_bf16_supported(including_emulation=False):
+            raise ValueError("--bf16 needs hardware support, use --fp16 or FP32")
+    if world > 1:
+        dist.init_process_group("nccl" if cuda else "gloo")
+    try:
+        train(args, device, rank, world)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="[%(asctime)s %(filename)s] %(message)s")
-
-    parser = argparse.ArgumentParser(description='Training')
-    parser.add_argument('--gpus', default='0,1,2,3', type=str, help='0,1,2,3')
-    parser.add_argument('--data_path', default='/your/data/path/Market-1501/train', type=str, help='training data path')
-    parser.add_argument('--num_epochs', default=15, type=int, help='number of epochs')
-    parser.add_argument('--batch_size', default=32, type=int, help='batch size')
-    parser.add_argument('--num_classes', default=0, type=int, help='number of classes')
-    parser.add_argument('--lr', default=0.05, type=float, help='learning rate')
-    parser.add_argument('--am', action="store_true", help='use am-softmax')
-    parser.add_argument('--model_parallel', action="store_true", help='use model parallel')
-    parser.add_argument('--fp16', action="store_true", help='use mixed-precision')
-    opt = parser.parse_args()
-
-    os.environ["CUDA_VISIBLE_DEVICES"] = opt.gpus
-    cudnn.benchmark = True
-    gpu_ids = opt.gpus.split(",")
-    num_gpus = len(gpu_ids)
-    opt.num_gpus = num_gpus
-
-    num_classes, data_loader = get_data_loader(opt.data_path, opt.batch_size)
-    if opt.num_classes < num_classes:
-        opt.num_classes = num_classes
-
-    class_split = None
-    if opt.model_parallel:
-        # If using model parallel, split the number of classes
-        # accroding to the number of GPUs
-        class_split = get_class_split(opt.num_classes, num_gpus)
-
-    model = ft_net(
-            feature_dim=256,
-            num_classes=opt.num_classes,
-            num_gpus=num_gpus,
-            am=opt.am,
-            model_parallel=opt.model_parallel,
-            class_split=class_split
-        )
-    optimizer_ft = optim.SGD(
-            model.parameters(),
-            lr=opt.lr,
-            weight_decay=5e-4,
-            momentum=0.9,
-            nesterov=True
-        )
-
-    if opt.fp16:
-        model, optimizer_ft = amp.initialize(model, optimizer_ft, opt_level = "O1")
-
-    if opt.model_parallel:
-        # When using model parallel, we wrap all the model except classifier in DataParallel
-        model.backbone = nn.DataParallel(model.backbone).cuda()
-        model.features = nn.DataParallel(model.features).cuda()
-        criterion = ModelParallelCrossEntropy().cuda()
-    else:
-        # When not using model parallel, we use DataParallel directly
-        model = nn.DataParallel(model).cuda()
-        criterion = nn.CrossEntropyLoss().cuda()
-
-    train_model(opt, data_loader, model, criterion, optimizer_ft, class_split)
+    main()

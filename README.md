@@ -1,78 +1,41 @@
-[English version](https://github.com/bindog/pytorch-model-parallel/blob/master/README_EN.md)
+[English](README_EN.md)
 
-# 显存均衡的模型并行实现(基于PyTorch、支持混合精度训练与分布式训练)
+# 显存均衡的模型并行训练
 
-## 为什么要用模型并行？暴力数据并行不就好了？
+假设只有 751 个人，硬把最后一层 FC 的输出维数改成 300 万，后面几张卡一个正样本也分不到，它们算出来的结果还有用吗？
 
-在人脸和re-id领域，部分私有的数据集的label数量可达上百万/千万/亿的规模，此时fc层的参数量就足以把显卡容量撑满，导致只能使用较小的`batch_size`，训练速度较慢，效果不佳
+有。它们算的负类照样要进 softmax 的分母。这个 Demo 把 FC 按类别切开，每个进程只存自己那几行权重，算交叉熵时也不用把所有 logits 拼回 0 号卡。
 
-## fc层模型并行我会，直接这样写不就好了？
+## 先在 CPU 上跑一下
 
-```python
-class FullyConnected(nn.Module):
-    def __init__(self, in_dim, out_dim, num_gpu, model_parallel=False):
-        super(FullyConnected, self).__init__()
-        self.num_gpu = num_gpu
-        self.model_parallel = model_parallel
-        if model_parallel:
-            self.fc_chunks = nn.ModuleList()
-            for i in range(num_gpu):
-                _class_num = out_dim // num_gpu
-                if i < (out_dim % num_gpu):
-                    _class_num += 1
-                self.fc_chunks.append(
-                    nn.Linear(in_dim, _class_num, bias=False).cuda(i)
-                )
-        else:
-            self.classifier = nn.Linear(in_dim, out_dim, bias=False)
+只需安装 [PyTorch](https://pytorch.org/get-started/locally/)（在 2.11 和 2.14 上试过）。下面两条命令各跑 3 个 batch，使用随机输入和一个线性层代替图片和 ResNet-50。
 
-    def forward(self, x):
-        if self.model_parallel:
-            x_list = []
-            for i in range(self.num_gpu):
-                _x = self.fc_chunks[i](x.cuda(i))
-                x_list.append(_x)
-            x = torch.cat(x_list, dim=1)
-            return x
-        else:
-            return self.classifier(x)
+```bash
+python train.py --cpu --am --model-parallel
+torchrun --standalone --nproc-per-node=2 train.py --cpu --am --model-parallel --sample-rate 0.2
 ```
 
-类似的实现在这个基于PyTorch的[人脸项目](https://github.com/ZhaoJ9014/face.evoLVe.PyTorch/blob/d5e31893f7e30c0f82262e701463fd83d9725381/head/metrics.py#L41)也能够看到
+- 默认 `--sample-rate 1`，算全部类别。改成 `0.2` 就是 Partial FC。每个分片先保留这批样本命中的所有正类，再随机抽负类补足两成。正类超过预算就全留，没命中正类的分片至少抽一个负类。
+- 抽样后，loss 和准确率只针对选中的类别。省下来的是参与计算的列数，本地 FC 权重、梯度和 SGD 的动量仍按完整分片分配。
+- 用 `python -m unittest` 在 CPU 上对照同一组类别的普通交叉熵，检查 loss、主干和 FC 的梯度。
 
-这个方案能够部分解决这个问题，但是又会引入新的问题：显存占用不均衡。由于最后结果依然要concat回0号卡上，且loss计算依然在0号卡上，0号卡的显存占用以及计算负载显著高于其他卡。受制于此，依然无法使用较大的`batch_size`
+## 用自己的图片
 
-## 这个项目解决了这些问题吗？
+再安装与 PyTorch 匹配的 torchvision。训练目录按 ImageFolder 组织，每人一个子目录。默认加载 ResNet-50 的 ImageNet 权重，离线可加 `--no-pretrained`。
 
-不仅解决了，还扩展到了更多场景下，支持人脸和re-id训练中常见的margin loss，支持混合精度训练与分布式训练。
+```bash
+torchrun --standalone --nproc-per-node=2 train.py --data_path /path/to/train \
+    --batch_size 32 --num_classes 1000000 --am --model_parallel --fp16
+```
 
-**几点小小的优势：**
+`--batch_size` 是全局 batch，需能被进程数整除。省略 `--num_classes` 时按目录数建分类器，填个更大的数就能复现开头的例子。单卡把 `torchrun --standalone --nproc-per-node=2` 换成 `python` 即可。老命令里的 `--gpus=0,1` 也能用。
 
-- 显存与计算负载合理分担到每张卡上，能够使用非常大的`batch_size`，训练得更加开心
-- 只需做一些小小的修改就可以适配主流的margin loss，如`ArcFace`、`SphereFace`、`CosFace`、`AM-softmax`等等
-- 相同的setting下对训练精度无影响（有数学推导保证结果正确）
-- 在某些情况下甚至能加速训练（得益于优化后CrossEntropyLoss计算的过程中通信开销的降低）
-- 支持混合精度训练与分布式训练
+开启 `--model_parallel` 后只给主干包 DDP，FC 分片各自更新。去掉它可以跑普通数据并行。`--am` 使用 AM-softmax（margin 0.35，scale 30）。`--fp16` 或 `--bf16` 只用于主干，分类头和交叉熵用 FP32，不依赖 Apex。
 
-## 我该如何使用？
+## 相关文章
 
-首先确认下你是否有必要使用模型并行：
+- [如何支撑上亿类别的人脸训练？](https://bindog.github.io/blog/2019/09/05/gpu-memory-balanced-model-parallel/)
+- [混合精度训练与模型并行适配](https://bindog.github.io/blog/2020/04/12/model-parallel-with-apex/)
+- [再谈 triplet loss 和上亿类人脸训练](https://bindog.github.io/blog/2026/12/29/triplet-loss-and-model-parallel-revisited/)
 
-- 数据集label规模是否在百万级以上？
-- 模型的最后一层是否为fc层，是否使用CrossEntropyLoss？
-- 显卡数量是否足够？（至少4~8张显卡）
-
-如果以上答案均为肯定，那么你可以考虑使用模型并行。但是由于模型并行需要hack model和optimizer（分布式条件下更为复杂），目前需要自行移植到你的项目中。
-
-- 普通的及混合精度训练可参考[master分支](https://github.com/bindog/pytorch-model-parallel/tree/master)
-- 分布式训练可参考[dist分支](https://github.com/bindog/pytorch-model-parallel/tree/dist)，目前仍在完善中
-
-## 其他框架怎么办？
-
-原理都是相通的，其他框架如MXNet甚至有对分布式支持更为友好的`kvstore`可供使用
-
-# 相关博客
-
-- [http://bindog.github.io/blog/2019/09/05/gpu-memory-balanced-model-parallel/](http://bindog.github.io/blog/2019/09/05/gpu-memory-balanced-model-parallel/)
-
-- [http://bindog.github.io/blog/2020/04/12/model-parallel-with-apex/](http://bindog.github.io/blog/2020/04/12/model-parallel-with-apex/)
+旧文中的单进程多卡代码见 [Apex 版](https://github.com/bindog/pytorch-model-parallel/tree/6dbb69d6c9cd6a4a5e575e9cb5fe0430b4ed2d10)，当时的多进程实现保留在 [dist 分支](https://github.com/bindog/pytorch-model-parallel/tree/dist)。
